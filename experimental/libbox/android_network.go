@@ -4,6 +4,12 @@ import (
 	"encoding/json"
 	"github.com/cacggghp/vk-turn-proxy/pkg/proxy"
 	"runtime"
+	"sync"
+)
+
+var (
+	androidProtectMu sync.RWMutex
+	androidProtectFn func(int32) error
 )
 
 // AndroidNetwork binds/protects each socket before connect and resolves hostnames
@@ -14,6 +20,13 @@ type AndroidNetwork interface {
 }
 
 func SetAndroidNetwork(network AndroidNetwork) {
+	androidProtectMu.Lock()
+	if network == nil {
+		androidProtectFn = nil
+	} else {
+		androidProtectFn = network.Protect
+	}
+	androidProtectMu.Unlock()
 	if network == nil {
 		proxy.SetPhysicalNetwork(nil, nil)
 		return

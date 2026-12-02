@@ -12,7 +12,7 @@ import (
 // The transport bootstraps before the command server exists. Keep a bounded
 // backlog, then deliver its standard-library logs to the normal sing-box stream.
 var prototypeLogs = newPrototypeLogWriter()
-var prototypeSecretField = regexp.MustCompile(`(?i)((?:access_token|success_token|anonym_token|anonymous_token|session_token|token|password|private_key|pre_shared_key|captcha_sid)"?\s*[=:]\s*"?)[^"\s&,}]+`)
+var prototypeSecretField = regexp.MustCompile(`(?i)((?:access_token|success_token|anonym_token|anonymous_token|session_token|lease_token|lease_id|token|wrap_a_password|password|private_key|pre_shared_key|captcha_sid)"?\s*[=:]\s*"?)[^"\s&,}]+`)
 var prototypeURL = regexp.MustCompile(`(?i)(?:https?|wdtt|vkturnproxy)://[^\s"'<>]+`)
 var prototypeKey = regexp.MustCompile(`(?i)((?:privatekey|publickey|username|credential|turn_password)"?\s*[=:]\s*"?)[^"\s&,}]+`)
 
@@ -37,6 +37,16 @@ func (w *prototypeLogWriter) reset(secrets []string) {
 	w.active = true
 }
 
+func (w *prototypeLogWriter) addSecrets(secrets []string) {
+	w.Lock()
+	defer w.Unlock()
+	for _, s := range secrets {
+		if s != "" {
+			w.secrets = append(w.secrets, s)
+		}
+	}
+}
+
 func (w *prototypeLogWriter) Write(data []byte) (int, error) {
 	w.Lock()
 	defer w.Unlock()
@@ -55,7 +65,7 @@ func (w *prototypeLogWriter) Write(data []byte) (int, error) {
 	if len(message) > 2048 {
 		message = string([]rune(message)[:min(len([]rune(message)), 1024)]) + "…"
 	}
-	message = "[VK TURN] " + message
+	message = "[TURN] " + message
 	if len(w.history) == 200 {
 		w.history = w.history[1:]
 	}

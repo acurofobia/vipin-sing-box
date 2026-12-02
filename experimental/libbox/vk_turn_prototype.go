@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,33 +22,114 @@ type VKTurnPrototypeSession struct {
 	Configuration string
 }
 
-// StartVKTurnPrototype bootstraps only the VK transport. WireGuard is created
-// by sing-box from the returned configuration, within the same Go runtime.
+type brokerLeaseInput struct {
+	LeaseID                    string   `json:"lease_id"`
+	Provider                   string   `json:"provider"`
+	Username                   string   `json:"username"`
+	Credential                 string   `json:"credential"`
+	Servers                    []string `json:"servers"`
+	BackupServers              []string `json:"backup_servers"`
+	Streams                    int      `json:"streams"`
+	OmitRequestedAddressFamily *bool    `json:"omit_requested_address_family"`
+	SendRefreshZeroOnClose     *bool    `json:"send_refresh_zero_on_close"`
+	Quirks                     *struct {
+		OmitRequestedAddressFamily bool `json:"omit_requested_address_family"`
+		SendRefreshZeroOnClose     bool `json:"send_refresh_zero_on_close"`
+	} `json:"quirks"`
+	ExpiresAt    string `json:"expires_at"`
+	RefreshAfter string `json:"refresh_after"`
+}
+
+func (in *brokerLeaseInput) toProxyLease() (proxy.BrokerLease, error) {
+	if in == nil {
+		return proxy.BrokerLease{}, fmt.Errorf("missing broker_lease")
+	}
+	for _, value := range []string{in.LeaseID, in.Provider, in.Username, in.Credential} {
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return proxy.BrokerLease{}, fmt.Errorf("invalid control characters in broker lease")
+		}
+	}
+	for _, addr := range append(append([]string(nil), in.Servers...), in.BackupServers...) {
+		if strings.ContainsAny(addr, "\r\n\x00") {
+			return proxy.BrokerLease{}, fmt.Errorf("invalid control characters in broker relay address")
+		}
+		if _, _, err := net.SplitHostPort(strings.TrimSpace(addr)); err != nil {
+			return proxy.BrokerLease{}, fmt.Errorf("invalid broker relay address")
+		}
+	}
+	if strings.TrimSpace(in.Username) == "" || strings.TrimSpace(in.Credential) == "" || len(in.Servers) == 0 {
+		return proxy.BrokerLease{}, fmt.Errorf("incomplete broker lease")
+	}
+	omitFamily := true
+	refreshZero := true
+	if in.Quirks != nil {
+		omitFamily = in.Quirks.OmitRequestedAddressFamily
+		refreshZero = in.Quirks.SendRefreshZeroOnClose
+	}
+	if in.OmitRequestedAddressFamily != nil {
+		omitFamily = *in.OmitRequestedAddressFamily
+	}
+	if in.SendRefreshZeroOnClose != nil {
+		refreshZero = *in.SendRefreshZeroOnClose
+	}
+	var expiresAt, refreshAfter time.Time
+	if strings.TrimSpace(in.ExpiresAt) != "" {
+		if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(in.ExpiresAt)); err == nil {
+			expiresAt = parsed
+		}
+	}
+	if strings.TrimSpace(in.RefreshAfter) != "" {
+		if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(in.RefreshAfter)); err == nil {
+			refreshAfter = parsed
+		}
+	}
+	streams := in.Streams
+	if streams <= 0 || streams > len(in.Servers) {
+		streams = len(in.Servers)
+	}
+	if streams > 8 {
+		streams = 8
+	}
+	return proxy.BrokerLease{
+		LeaseID:                    strings.TrimSpace(in.LeaseID),
+		Provider:                   strings.TrimSpace(in.Provider),
+		Username:                   strings.TrimSpace(in.Username),
+		Credential:                 strings.TrimSpace(in.Credential),
+		Servers:                    in.Servers,
+		BackupServers:              in.BackupServers,
+		Streams:                    streams,
+		OmitRequestedAddressFamily: omitFamily,
+		SendRefreshZeroOnClose:     refreshZero,
+		ExpiresAt:                  expiresAt,
+		RefreshAfter:               refreshAfter,
+	}, nil
+}
+
+// StartVKTurnPrototype bootstraps the TURN broker transport (or builds VLESS /
+// baseline sing-box configuration). WireGuard is created by sing-box from the
+// returned configuration within the same Go runtime.
 func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if !vkturn.SessionsStopped() {
-		return nil, fmt.Errorf("previous VK TURN workers are still stopping")
+		return nil, fmt.Errorf("previous TURN workers are still stopping")
 	}
 	var settings struct {
-		Route          json.RawMessage        `json:"route"`
-		Generation     int64                  `json:"generation"`
-		Baseline       bool                   `json:"baseline"`
-		Mode           string                 `json:"mode"`
-		VLESS          json.RawMessage        `json:"vless"`
-		VLESSOutbounds []json.RawMessage      `json:"vless_outbounds"`
-		VLESSPrimary   string                 `json:"vless_primary"`
-		WireGuard      vkturn.WireGuardConfig `json:"wireguard"`
+		Route          json.RawMessage   `json:"route"`
+		Generation     int64             `json:"generation"`
+		Baseline       bool              `json:"baseline"`
+		Mode           string            `json:"mode"`
+		VLESS          json.RawMessage   `json:"vless"`
+		VLESSOutbounds []json.RawMessage `json:"vless_outbounds"`
+		VLESSPrimary   string            `json:"vless_primary"`
 		Proxy          struct {
-			VKLink     string `json:"vk_link"`
-			PeerAddr   string `json:"peer_addr"`
-			UseUDP     bool   `json:"use_udp"`
-			UseWrapA   bool   `json:"use_wrap_a"`
-			Password   string `json:"wrap_a_password"`
-			DeviceID   string `json:"device_id"`
-			NumConns   int    `json:"num_conns"`
-			TurnServer string `json:"turn_server"`
-			TurnPort   string `json:"turn_port"`
+			PeerAddr         string            `json:"peer_addr"`
+			UseUDP           *bool             `json:"use_udp"`
+			AllowTCPFallback *bool             `json:"allow_tcp_fallback"`
+			UseWrapA         *bool             `json:"use_wrap_a"`
+			Password         string            `json:"wrap_a_password"`
+			DeviceID         string            `json:"device_id"`
+			NumConns         int               `json:"num_conns"`
+			BrokerLease      *brokerLeaseInput `json:"broker_lease"`
 		} `json:"proxy"`
-		CachePath string `json:"cache_path"`
 	}
 	if err := json.Unmarshal([]byte(input), &settings); err != nil {
 		return nil, fmt.Errorf("invalid prototype settings")
@@ -67,25 +149,50 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 		text, err := vkturn.BuildVLESSConfiguration(settings.Route, settings.VLESS)
 		return &VKTurnPrototypeSession{Configuration: text}, err
 	}
-	if settings.Mode != "" && settings.Mode != "vk-turn" {
-		return nil, fmt.Errorf("unknown prototype connection mode")
-	}
-	if settings.Proxy.NumConns < 1 || settings.Proxy.NumConns > 50 {
-		return nil, fmt.Errorf("TURN connection count must be 1...50")
+	if settings.Mode != "turn-broker" {
+		return nil, fmt.Errorf("unsupported connection mode %q", settings.Mode)
 	}
 	pc := settings.Proxy
-	if err := validateTURNProfile(pc.UseWrapA, pc.Password, pc.DeviceID, settings.WireGuard); err != nil {
+	useWrapA := true
+	if pc.UseWrapA != nil {
+		useWrapA = *pc.UseWrapA
+	}
+	if err := validateTurnBrokerProfile(useWrapA, pc.PeerAddr, pc.Password, pc.DeviceID, pc.BrokerLease); err != nil {
 		return nil, err
 	}
-	for _, value := range []string{pc.Password, pc.DeviceID, pc.PeerAddr, pc.VKLink} {
-		if strings.ContainsAny(value, "\r\n\x00") {
-			return nil, fmt.Errorf("invalid control characters in TURN settings")
-		}
+	lease, err := pc.BrokerLease.toProxyLease()
+	if err != nil {
+		return nil, err
 	}
-	prototypeLogs.reset([]string{pc.VKLink, pc.Password, settings.WireGuard.PrivateKey, settings.WireGuard.PresharedKey})
-	p := proxy.NewProxy(proxy.Config{VKLink: pc.VKLink, PeerAddr: pc.PeerAddr, UseUDP: pc.UseUDP, UseSrtp: !pc.UseWrapA, UseDTLS: !pc.UseWrapA,
-		UseWrapA: pc.UseWrapA, WrapAPassword: pc.Password, DeviceID: pc.DeviceID, NumConns: pc.NumConns,
-		TurnServer: pc.TurnServer, TurnPort: pc.TurnPort, CredCachePath: ""})
+	numConns := pc.NumConns
+	if numConns <= 0 {
+		numConns = lease.Streams
+	}
+	if numConns < 1 || numConns > 8 {
+		return nil, fmt.Errorf("TURN stream count must be 1...8")
+	}
+	if numConns > len(lease.Servers) {
+		numConns = len(lease.Servers)
+	}
+	useUDP := true
+	if pc.UseUDP != nil {
+		useUDP = *pc.UseUDP
+	}
+	allowTCPFallback := true
+	if pc.AllowTCPFallback != nil {
+		allowTCPFallback = *pc.AllowTCPFallback
+	}
+	prototypeLogs.reset([]string{pc.Password, pc.DeviceID, lease.Username, lease.Credential, lease.LeaseID})
+	p := proxy.NewProxy(proxy.Config{
+		PeerAddr:         pc.PeerAddr,
+		UseUDP:           useUDP,
+		AllowTCPFallback: allowTCPFallback,
+		UseWrapA:         true,
+		WrapAPassword:    pc.Password,
+		DeviceID:         pc.DeviceID,
+		NumConns:         numConns,
+		BrokerLease:      &lease,
+	})
 	if settings.Generation == 0 {
 		settings.Generation = vkturn.BeginSession()
 	}
@@ -99,24 +206,26 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 			vkturn.StopSession(id)
 		}
 	}()
-	if err := p.WaitBootstrap(90 * time.Second); err != nil {
-		return nil, fmt.Errorf("VK TURN bootstrap failed: %w", err)
+	if err := p.WaitBootstrap(45 * time.Second); err != nil {
+		return nil, fmt.Errorf("TURN broker bootstrap failed: %w", err)
 	}
-	wg := settings.WireGuard
-	if pc.UseWrapA {
-		provision, err := p.WaitWrapAProvision(30 * time.Second)
-		if err != nil {
-			return nil, fmt.Errorf("WRAP-A provisioning failed: %w", err)
-		}
-		privateKey, err := hex.DecodeString(provision.PrivateKeyHex)
-		if err != nil || len(privateKey) != 32 {
-			return nil, fmt.Errorf("invalid provisioned private key")
-		}
-		publicKey, err := hex.DecodeString(provision.PeerPublicKeyHex)
-		if err != nil || len(publicKey) != 32 {
-			return nil, fmt.Errorf("invalid provisioned public key")
-		}
-		wg = vkturn.WireGuardConfig{PrivateKey: base64.StdEncoding.EncodeToString(privateKey), PublicKey: base64.StdEncoding.EncodeToString(publicKey), Address: provision.Address, MTU: provision.MTU}
+	provision, err := p.WaitWrapAProvision(30 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("WRAP-A provisioning failed: %w", err)
+	}
+	privateKey, err := hex.DecodeString(provision.PrivateKeyHex)
+	if err != nil || len(privateKey) != 32 {
+		return nil, fmt.Errorf("invalid provisioned private key")
+	}
+	publicKey, err := hex.DecodeString(provision.PeerPublicKeyHex)
+	if err != nil || len(publicKey) != 32 {
+		return nil, fmt.Errorf("invalid provisioned public key")
+	}
+	wg := vkturn.WireGuardConfig{
+		PrivateKey: base64.StdEncoding.EncodeToString(privateKey),
+		PublicKey:  base64.StdEncoding.EncodeToString(publicKey),
+		Address:    provision.Address,
+		MTU:        provision.MTU,
 	}
 	if wg.MTU < 1280 || wg.MTU > 1500 {
 		wg.MTU = 1280
@@ -130,6 +239,21 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	}
 	success = true
 	return &VKTurnPrototypeSession{ID: id, Configuration: text}, nil
+}
+
+// UpdateVKTurnBrokerLease hot-updates credentials and relay servers for a live
+// turn-broker session without interrupting active connections.
+func UpdateVKTurnBrokerLease(sessionID int64, leaseJSON string) error {
+	var raw brokerLeaseInput
+	if err := json.Unmarshal([]byte(leaseJSON), &raw); err != nil {
+		return fmt.Errorf("invalid broker lease JSON")
+	}
+	lease, err := raw.toProxyLease()
+	if err != nil {
+		return err
+	}
+	prototypeLogs.addSecrets([]string{lease.Username, lease.Credential, lease.LeaseID})
+	return vkturn.UpdateBrokerLease(sessionID, lease)
 }
 
 func StopVKTurnPrototype(id int64) { vkturn.StopSession(id) }
@@ -160,15 +284,35 @@ func BeginVKTurnPrototype() int64 {
 }
 
 type VKTurnPrototypeStats struct {
-	ActiveConnections int32
-	TxBytes           int64
-	RxBytes           int64
-	Error             string
+	ActiveConnections      int32
+	TxBytes                int64
+	RxBytes                int64
+	Error                  string
+	BrokerNeedsRotation    bool
+	BrokerFailedServersJSON string
+	BrokerAuthError        string
+	BrokerUsingTCPFallback bool
 }
 
 func GetVKTurnPrototypeStats(id int64) *VKTurnPrototypeStats {
 	s := vkturn.SessionStats(id)
-	return &VKTurnPrototypeStats{ActiveConnections: s.ActiveConns, TxBytes: s.TxBytes, RxBytes: s.RxBytes, Error: vkturn.SessionError(id)}
+	health := vkturn.BrokerHealth(id)
+	failedJSON := "[]"
+	if len(health.FailedServers) > 0 {
+		if encoded, err := json.Marshal(health.FailedServers); err == nil {
+			failedJSON = string(encoded)
+		}
+	}
+	return &VKTurnPrototypeStats{
+		ActiveConnections:      s.ActiveConns,
+		TxBytes:                s.TxBytes,
+		RxBytes:                s.RxBytes,
+		Error:                  vkturn.SessionError(id),
+		BrokerNeedsRotation:    health.NeedsRotation,
+		BrokerFailedServersJSON: failedJSON,
+		BrokerAuthError:        health.AuthError,
+		BrokerUsingTCPFallback: health.UsingTCPFallback,
+	}
 }
 
 // VerifyVKTurnPrototypeOOMProfiles exercises the former crash path on the device
@@ -193,17 +337,22 @@ func VerifyVKTurnPrototypeOOMProfiles(directory string) error {
 	return os.WriteFile(filepath.Join(directory, "verified.json"), status, 0600)
 }
 
-// Validate the selected profile before starting any credential or TURN workers.
-func validateTURNProfile(wrapA bool, password, deviceID string, wg vkturn.WireGuardConfig) error {
-	if wrapA {
-		if password == "" || deviceID == "" {
-			return fmt.Errorf("WRAP-A requires gateway password and installation device ID")
+// Validate the broker profile before starting any TURN workers.
+func validateTurnBrokerProfile(wrapA bool, peerAddr, password, deviceID string, lease *brokerLeaseInput) error {
+	if !wrapA {
+		return fmt.Errorf("turn-broker requires WRAP-A transport")
+	}
+	if strings.TrimSpace(peerAddr) == "" || strings.TrimSpace(password) == "" || strings.TrimSpace(deviceID) == "" {
+		return fmt.Errorf("turn-broker requires peer address, gateway password, and installation device ID")
+	}
+	for _, value := range []string{peerAddr, password, deviceID} {
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return fmt.Errorf("invalid control characters in TURN settings")
 		}
-		return nil
 	}
-	if wg.MTU < 1280 || wg.MTU > 1500 {
-		return fmt.Errorf("invalid SRTP WireGuard MTU")
+	if _, _, err := net.SplitHostPort(strings.TrimSpace(peerAddr)); err != nil {
+		return fmt.Errorf("invalid TURN peer address")
 	}
-	_, err := vkturn.BuildConfiguration(json.RawMessage(`{"final":"vk-wg"}`), &wg, 1)
+	_, err := lease.toProxyLease()
 	return err
 }

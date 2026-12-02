@@ -1,30 +1,38 @@
 package libbox
 
 import (
-	"strings"
 	"testing"
-
-	"github.com/sagernet/sing-box/protocol/vkturn"
 )
 
-func TestTURNProfilesValidateBeforeBootstrap(t *testing.T) {
-	wg := vkturn.WireGuardConfig{PrivateKey: strings.Repeat("A", 43) + "=", PublicKey: strings.Repeat("A", 43) + "=", Address: "10.0.0.2/32", MTU: 1280}
-	if err := validateTURNProfile(false, "", "", wg); err != nil {
-		t.Fatal("SRTP profile rejected:", err)
+func TestTurnBrokerProfilesValidateBeforeBootstrap(t *testing.T) {
+	validLease := &brokerLeaseInput{
+		LeaseID:    "lease-1",
+		Provider:   "max",
+		Username:   "1796245000:123456",
+		Credential: "secret-cred",
+		Servers:    []string{"155.212.193.10:19302"},
+		Streams:    1,
 	}
-	if err := validateTURNProfile(true, "password", "installation", vkturn.WireGuardConfig{}); err != nil {
-		t.Fatal("WRAP-A profile rejected:", err)
+	if err := validateTurnBrokerProfile(true, "wd2.stopstars.sbs:56000", "password", "installation", validLease); err != nil {
+		t.Fatal("valid turn-broker profile rejected:", err)
 	}
-	for _, input := range []struct {
+	if _, err := StartVKTurnPrototype(`{"mode":"vk-turn","proxy":{"vk_link":"https://vk.com/call/join/abc"}}`); err == nil {
+		t.Fatal("legacy vk-turn mode must be rejected")
+	}
+	for _, tc := range []struct {
 		wrap             bool
-		password, device string
-		wg               vkturn.WireGuardConfig
+		peer, pass, dev  string
+		lease            *brokerLeaseInput
 	}{
-		{true, "", "installation", wg}, {true, "password", "", wg}, {false, "", "", vkturn.WireGuardConfig{}},
-		{false, "", "", vkturn.WireGuardConfig{PrivateKey: wg.PrivateKey, PublicKey: wg.PublicKey, PresharedKey: "bad", Address: wg.Address, MTU: 1280}},
+		{false, "wd2.stopstars.sbs:56000", "password", "installation", validLease},
+		{true, "", "password", "installation", validLease},
+		{true, "wd2.stopstars.sbs:56000", "", "installation", validLease},
+		{true, "wd2.stopstars.sbs:56000", "password", "", validLease},
+		{true, "wd2.stopstars.sbs:56000", "password", "installation", nil},
+		{true, "wd2.stopstars.sbs:56000", "password", "installation", &brokerLeaseInput{Username: "u", Credential: "c"}},
 	} {
-		if err := validateTURNProfile(input.wrap, input.password, input.device, input.wg); err == nil {
-			t.Fatal("invalid transport profile accepted")
+		if err := validateTurnBrokerProfile(tc.wrap, tc.peer, tc.pass, tc.dev, tc.lease); err == nil {
+			t.Fatalf("invalid turn-broker profile accepted: %+v", tc)
 		}
 	}
 }

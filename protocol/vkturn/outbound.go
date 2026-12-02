@@ -154,6 +154,26 @@ func SessionError(id int64) string {
 	return p.TerminalError()
 }
 
+func UpdateBrokerLease(id int64, lease proxy.BrokerLease) error {
+	sessionsMu.Lock()
+	p := sessions[id]
+	sessionsMu.Unlock()
+	if p == nil {
+		return fmt.Errorf("TURN session %d is not active", id)
+	}
+	return p.UpdateBrokerLease(lease)
+}
+
+func BrokerHealth(id int64) proxy.BrokerHealthSnapshot {
+	sessionsMu.Lock()
+	p := sessions[id]
+	sessionsMu.Unlock()
+	if p == nil {
+		return proxy.BrokerHealthSnapshot{}
+	}
+	return p.BrokerHealth()
+}
+
 // NotifyNetworkChanged must follow selection of the new physical Network.
 // Keep registration locked through delivery so a late event cannot affect a
 // replacement session's installation-scoped socket hooks.
