@@ -2,12 +2,14 @@ package libbox
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,10 +25,13 @@ import (
 )
 
 const (
-	dnsLeaseProtocolVersion = 1
-	dnsLeaseHKDFInfo        = "vipin-dns-lease-v1"
-	dnsLeaseHeaderLen       = 16
-	dnsLeaseMaxLabelLen     = 56
+	dnsLeaseProtocolVersion     = 1
+	dnsBootstrapProtocolVersion = 2
+	dnsLeaseHKDFInfo            = "vipin-dns-lease-v1"
+	dnsBootstrapHKDFInfo        = "vipin-dns-bootstrap-v2"
+	dnsLeaseHeaderLen           = 16
+	dnsBootstrapHeaderLen       = 37
+	dnsLeaseMaxLabelLen         = 63
 
 	dnsLeaseStatusOK                     = 0
 	dnsLeaseStatusDeviceRevoked          = 1
@@ -268,6 +273,10 @@ func decryptDNSLeaseResponse(ciphertext, header, key []byte) (*dnsLeaseResponseJ
 	if err != nil {
 		return nil, fmt.Errorf("DNS lease AEAD open failed: %w", err)
 	}
+	return parseDNSLeaseResponsePlaintext(plain)
+}
+
+func parseDNSLeaseResponsePlaintext(plain []byte) (*dnsLeaseResponseJSON, error) {
 	if len(plain) < 9 {
 		return nil, errors.New("DNS lease payload too short")
 	}
@@ -678,4 +687,243 @@ func FetchTurnLeaseViaDNS(requestJSON string) (string, error) {
 		lastErr = errors.New("DNS lease lookup timed out")
 	}
 	return "", fmt.Errorf("DNS lease RPC failed: %w", lastErr)
+}
+
+type dnsBootstrapRequest struct {
+	ShortUUID    string   `json:"short_uuid"`
+	HWID         string   `json:"hwid"`
+	ServerPubKey string   `json:"server_pubkey"`
+	Zone         string   `json:"zone"`
+	Resolvers    []string `json:"resolvers"`
+	SystemDNS    []string `json:"system_dns"`
+	ForceRotate  bool     `json:"force_rotate"`
+	Streams      int      `json:"streams"`
+	TimeoutMs    int      `json:"timeout_ms"`
+}
+
+func decodeServerX25519PubKey(encoded string) ([]byte, error) {
+	clean := strings.TrimSpace(encoded)
+	if clean == "" {
+		return nil, errors.New("missing server_pubkey")
+	}
+	if raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(clean, "=")); err == nil && len(raw) == 32 {
+		return raw, nil
+	}
+	if raw, err := base64.StdEncoding.DecodeString(clean); err == nil && len(raw) == 32 {
+		return raw, nil
+	}
+	if raw, err := hex.DecodeString(clean); err == nil && len(raw) == 32 {
+		return raw, nil
+	}
+	return nil, errors.New("invalid X25519 server_pubkey")
+}
+
+func encodeDNSBootstrapQName(req dnsBootstrapRequest, nowUnix uint32) (string, []byte, []byte, error) {
+	zone := strings.Trim(strings.TrimSpace(strings.ToLower(req.Zone)), ".")
+	shortUUID := strings.TrimSpace(req.ShortUUID)
+	hwid := strings.TrimSpace(req.HWID)
+	if zone == "" || len(shortUUID) == 0 || len(shortUUID) > 64 || hwid == "" {
+		return "", nil, nil, errors.New("incomplete DNS bootstrap request")
+	}
+	serverPubBytes, err := decodeServerX25519PubKey(req.ServerPubKey)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	serverPub, err := ecdh.X25519().NewPublicKey(serverPubBytes)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("invalid X25519 server_pubkey: %w", err)
+	}
+	clientPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	clientPubBytes := clientPriv.PublicKey().Bytes()
+	shared, err := clientPriv.ECDH(serverPub)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	salt := make([]byte, 0, 64)
+	salt = append(salt, clientPubBytes...)
+	salt = append(salt, serverPubBytes...)
+	keyReader := hkdf.New(sha256.New, shared, salt, []byte(dnsBootstrapHKDFInfo))
+	symKey := make([]byte, chacha20poly1305.KeySize)
+	if _, err := io.ReadFull(keyReader, symKey); err != nil {
+		return "", nil, nil, err
+	}
+	aead, err := chacha20poly1305.New(symKey)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	header := make([]byte, dnsBootstrapHeaderLen)
+	header[0] = dnsBootstrapProtocolVersion
+	copy(header[1:33], clientPubBytes)
+	binary.BigEndian.PutUint32(header[33:37], nowUnix)
+	hdrHash := sha256.Sum256(header)
+
+	plain := make([]byte, 0, 1+len(shortUUID)+33+1)
+	plain = append(plain, byte(len(shortUUID)))
+	plain = append(plain, shortUUID...)
+	if len(hwid) == 64 {
+		if rawHwid, decErr := hex.DecodeString(hwid); decErr == nil && len(rawHwid) == 32 {
+			plain = append(plain, 0x01)
+			plain = append(plain, rawHwid...)
+		} else {
+			if len(hwid) > 64 {
+				return "", nil, nil, errors.New("hwid too long")
+			}
+			plain = append(plain, 0x00, byte(len(hwid)))
+			plain = append(plain, hwid...)
+		}
+	} else {
+		if len(hwid) > 64 {
+			return "", nil, nil, errors.New("hwid too long")
+		}
+		plain = append(plain, 0x00, byte(len(hwid)))
+		plain = append(plain, hwid...)
+	}
+
+	streams := req.Streams
+	if streams <= 0 {
+		streams = 2
+	}
+	if streams > 8 {
+		streams = 8
+	}
+	var flags byte
+	if req.ForceRotate {
+		flags |= 0x01
+	}
+	flags |= byte((streams & 0x0F) << 1)
+	plain = append(plain, flags)
+
+	nonce := make([]byte, chacha20poly1305.NonceSize)
+	nonce[0] = 0x01
+	copy(nonce[1:], hdrHash[:11])
+
+	ct := aead.Seal(nil, nonce, plain, header)
+	rawPacket := make([]byte, 0, len(header)+len(ct))
+	rawPacket = append(rawPacket, header...)
+	rawPacket = append(rawPacket, ct...)
+
+	b32 := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(rawPacket))
+	var labels []string
+	for i := 0; i < len(b32); i += dnsLeaseMaxLabelLen {
+		end := i + dnsLeaseMaxLabelLen
+		if end > len(b32) {
+			end = len(b32)
+		}
+		labels = append(labels, b32[i:end])
+	}
+	fqdn := strings.Join(labels, ".") + "." + zone + "."
+	if len(strings.TrimSuffix(fqdn, ".")) > 253 {
+		return "", nil, nil, errors.New("bootstrap DNS QNAME exceeds 253 bytes")
+	}
+	return fqdn, header, symKey, nil
+}
+
+func decryptDNSBootstrapResponse(ciphertext, header, symKey []byte) (*dnsLeaseResponseJSON, error) {
+	if len(header) != dnsBootstrapHeaderLen {
+		return nil, errors.New("invalid bootstrap header")
+	}
+	aead, err := chacha20poly1305.New(symKey)
+	if err != nil {
+		return nil, err
+	}
+	hdrHash := sha256.Sum256(header)
+	nonce := make([]byte, chacha20poly1305.NonceSize)
+	nonce[0] = 0x02
+	copy(nonce[1:], hdrHash[:11])
+	plain, err := aead.Open(nil, nonce, ciphertext, header)
+	if err != nil {
+		return nil, fmt.Errorf("DNS bootstrap AEAD open failed: %w", err)
+	}
+	return parseDNSLeaseResponsePlaintext(plain)
+}
+
+// FetchTurnBootstrapViaDNS performs a v2 X25519 1-RTT encrypted DNS Bootstrap
+// RPC using only the user's subscription short_uuid, installation hwid, and
+// the server's static X25519 public key. Works on clean installs behind strict
+// allowlists without any pre-existing TURN lease or VpnService.
+func FetchTurnBootstrapViaDNS(requestJSON string) (string, error) {
+	var req dnsBootstrapRequest
+	if err := json.Unmarshal([]byte(requestJSON), &req); err != nil {
+		return "", fmt.Errorf("invalid DNS bootstrap request JSON")
+	}
+	timeout := 8 * time.Second
+	if req.TimeoutMs >= 1000 && req.TimeoutMs <= 30000 {
+		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	chain := buildResolverChain(req.Resolvers, req.SystemDNS)
+	if len(chain) == 0 {
+		return "", errors.New("no DNS bootstrap resolvers configured")
+	}
+
+	var lastErr error
+	for _, resolverSpec := range chain {
+		if ctx.Err() != nil {
+			break
+		}
+		for _, qtype := range []uint16{dns.TypeTXT, dns.TypeAAAA} {
+			if ctx.Err() != nil {
+				break
+			}
+			fqdn, header, symKey, err := encodeDNSBootstrapQName(req, uint32(time.Now().Unix()))
+			if err != nil {
+				return "", err
+			}
+			query := new(dns.Msg)
+			query.SetQuestion(fqdn, qtype)
+			query.RecursionDesired = true
+			query.SetEdns0(1232, false)
+
+			ans, err := exchangeDNSWire(ctx, resolverSpec, query)
+			if err != nil {
+				lastErr = err
+				break
+			}
+			if ans.Rcode != dns.RcodeSuccess {
+				lastErr = fmt.Errorf("dns rcode %d from %s", ans.Rcode, resolverSpec)
+				break
+			}
+			var ciphertext []byte
+			if qtype == dns.TypeTXT {
+				if ans.Truncated {
+					lastErr = errors.New("truncated TXT response")
+					continue
+				}
+				ciphertext, err = extractCiphertextFromTXT(ans)
+			} else {
+				ciphertext, err = extractCiphertextFromAAAA(ans)
+			}
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			decoded, err := decryptDNSBootstrapResponse(ciphertext, header, symKey)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			decoded.Resolver = resolverSpec
+			if qtype == dns.TypeTXT {
+				decoded.QType = "TXT"
+			} else {
+				decoded.QType = "AAAA"
+			}
+			out, err := json.Marshal(decoded)
+			if err != nil {
+				return "", err
+			}
+			return string(out), nil
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("DNS bootstrap lookup timed out")
+	}
+	return "", fmt.Errorf("DNS bootstrap RPC failed: %w", lastErr)
 }

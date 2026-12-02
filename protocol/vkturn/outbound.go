@@ -18,9 +18,42 @@ import (
 
 var sessionsMu sync.Mutex
 var sessions = make(map[int64]*proxy.Proxy)
+var bootstrapSessions = make(map[int64]*proxy.Proxy)
 var retiring = make(map[int64]chan struct{})
 var nextSession atomic.Int64
+var nextBootstrapSession atomic.Int64
 var generation int64
+
+// AddBootstrapSession registers an isolated short-lived TURN proxy session
+// (negative ID) for in-process subscription bootstrap without interfering with
+// the primary VPN session lifecycle or global physical sockets.
+func AddBootstrapSession(p *proxy.Proxy) int64 {
+	id := -nextBootstrapSession.Add(1)
+	sessionsMu.Lock()
+	bootstrapSessions[id] = p
+	p.StartAsync()
+	sessionsMu.Unlock()
+	return id
+}
+
+func StopBootstrapSession(id int64) {
+	sessionsMu.Lock()
+	p := bootstrapSessions[id]
+	delete(bootstrapSessions, id)
+	sessionsMu.Unlock()
+	if p == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		p.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+	}
+}
 
 func BeginSession() int64 {
 	sessionsMu.Lock()
@@ -103,7 +136,12 @@ func RegisterOutbound(registry *outbound.Registry) {
 }
 func NewOutbound(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options Options) (adapter.Outbound, error) {
 	sessionsMu.Lock()
-	p := sessions[options.Session]
+	var p *proxy.Proxy
+	if options.Session < 0 {
+		p = bootstrapSessions[options.Session]
+	} else {
+		p = sessions[options.Session]
+	}
 	sessionsMu.Unlock()
 	if p == nil {
 		return nil, fmt.Errorf("VK TURN session is not prepared")

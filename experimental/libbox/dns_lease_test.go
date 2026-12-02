@@ -1,9 +1,11 @@
 package libbox
 
 import (
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/miekg/dns"
 	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/hkdf"
 )
 
 func packU8Str(s string) []byte {
@@ -39,6 +42,30 @@ func packIPv4PortList(addrs []string) []byte {
 		out = binary.BigEndian.AppendUint16(out, port)
 	}
 	return out
+}
+
+func buildMockLeasePayload(status byte, revision uint64) []byte {
+	payload := make([]byte, 0, 260)
+	payload = append(payload, status)
+	payload = binary.BigEndian.AppendUint64(payload, revision)
+	if status == dnsLeaseStatusOK {
+		payload = append(payload, packU8Str("wd2.stopstars.sbs")...)
+		payload = binary.BigEndian.AppendUint16(payload, 56000)
+		payload = binary.BigEndian.AppendUint16(payload, 56003)
+		payload = binary.BigEndian.AppendUint16(payload, 56001)
+		payload = append(payload, packU8Str("node-pass-123")...)
+		payload = append(payload, packU8Str("binding-uuid-1")...)
+		payload = append(payload, packU8Str("lease-uuid-1")...)
+		payload = append(payload, packU8Str("max")...)
+		payload = append(payload, 2, dnsLeaseQuirkOmitRequestedAddressFamily|dnsLeaseQuirkSendRefreshZeroOnClose)
+		payload = binary.BigEndian.AppendUint64(payload, uint64(time.Now().Add(6*time.Hour).Unix()))
+		payload = binary.BigEndian.AppendUint64(payload, uint64(time.Now().Add(3*time.Hour).Unix()))
+		payload = append(payload, packU8Str("1796245000:111222")...)
+		payload = append(payload, packU8Str("turn-cred-secret")...)
+		payload = append(payload, packIPv4PortList([]string{"155.212.193.10:19302", "155.212.197.11:19302"})...)
+		payload = append(payload, packIPv4PortList([]string{"155.212.205.12:19302"})...)
+	}
+	return payload
 }
 
 func buildTestEncryptedLeaseResponse(t *testing.T, qname, zone, token string, status byte, revision uint64) []byte {
@@ -66,26 +93,7 @@ func buildTestEncryptedLeaseResponse(t *testing.T, qname, zone, token string, st
 		t.Fatalf("request AEAD verify failed: %v", err)
 	}
 
-	payload := make([]byte, 0, 260)
-	payload = append(payload, status)
-	payload = binary.BigEndian.AppendUint64(payload, revision)
-	if status == dnsLeaseStatusOK {
-		payload = append(payload, packU8Str("wd2.stopstars.sbs")...)
-		payload = binary.BigEndian.AppendUint16(payload, 56000)
-		payload = binary.BigEndian.AppendUint16(payload, 56003)
-		payload = binary.BigEndian.AppendUint16(payload, 56001)
-		payload = append(payload, packU8Str("node-pass-123")...)
-		payload = append(payload, packU8Str("binding-uuid-1")...)
-		payload = append(payload, packU8Str("lease-uuid-1")...)
-		payload = append(payload, packU8Str("max")...)
-		payload = append(payload, 2, dnsLeaseQuirkOmitRequestedAddressFamily|dnsLeaseQuirkSendRefreshZeroOnClose)
-		payload = binary.BigEndian.AppendUint64(payload, uint64(time.Now().Add(6*time.Hour).Unix()))
-		payload = binary.BigEndian.AppendUint64(payload, uint64(time.Now().Add(3*time.Hour).Unix()))
-		payload = append(payload, packU8Str("1796245000:111222")...)
-		payload = append(payload, packU8Str("turn-cred-secret")...)
-		payload = append(payload, packIPv4PortList([]string{"155.212.193.10:19302", "155.212.197.11:19302"})...)
-		payload = append(payload, packIPv4PortList([]string{"155.212.205.12:19302"})...)
-	}
+	payload := buildMockLeasePayload(status, revision)
 
 	respNonce := make([]byte, chacha20poly1305.NonceSize)
 	respNonce[0] = 0x02
@@ -267,5 +275,112 @@ func TestFetchTurnLeaseViaDNSDotTXTAndAAAAFallback(t *testing.T) {
 	}
 	if outRev.Status != dnsLeaseStatusDeviceRevoked || outRev.StatusCode != "device_revoked" || outRev.QType != "AAAA" || outRev.DeviceAccessRevision != 19 {
 		t.Fatalf("unexpected AAAA revoked result: %+v", outRev)
+	}
+}
+
+func TestFetchTurnBootstrapViaDNSX25519(t *testing.T) {
+	serverPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate x25519: %v", err)
+	}
+	serverPubBytes := serverPriv.PublicKey().Bytes()
+	serverPubB64 := base64.RawURLEncoding.EncodeToString(serverPubBytes)
+	zone := "l.stopstars.sbs"
+
+	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer udpConn.Close()
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, rerr := udpConn.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			var req dns.Msg
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Question) == 0 {
+				continue
+			}
+			qname := strings.TrimSuffix(strings.ToLower(req.Question[0].Name), ".")
+			prefix := strings.TrimSuffix(qname, "."+zone)
+			joined := strings.ToUpper(strings.ReplaceAll(prefix, ".", ""))
+			raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(joined)
+			if err != nil || len(raw) < dnsBootstrapHeaderLen+16 || raw[0] != dnsBootstrapProtocolVersion {
+				continue
+			}
+			header := raw[:dnsBootstrapHeaderLen]
+			clientPub, err := ecdh.X25519().NewPublicKey(header[1:33])
+			if err != nil {
+				continue
+			}
+			shared, err := serverPriv.ECDH(clientPub)
+			if err != nil {
+				continue
+			}
+			salt := append(append([]byte(nil), header[1:33]...), serverPubBytes...)
+			symKey := make([]byte, chacha20poly1305.KeySize)
+			_, _ = io.ReadFull(hkdf.New(sha256.New, shared, salt, []byte(dnsBootstrapHKDFInfo)), symKey)
+			aead, _ := chacha20poly1305.New(symKey)
+			hdrHash := sha256.Sum256(header)
+			reqNonce := append([]byte{0x01}, hdrHash[:11]...)
+			plain, err := aead.Open(nil, reqNonce, raw[dnsBootstrapHeaderLen:], header)
+			if err != nil {
+				continue
+			}
+			if int(plain[0]) != len("subkey123456") || string(plain[1:1+int(plain[0])]) != "subkey123456" {
+				continue
+			}
+
+			respPlain := buildMockLeasePayload(dnsLeaseStatusOK, 11)
+			respNonce := append([]byte{0x02}, hdrHash[:11]...)
+			ct := aead.Seal(nil, respNonce, respPlain, header)
+			b64 := base64.StdEncoding.EncodeToString(ct)
+			var chunks []string
+			for i := 0; i < len(b64); i += 180 {
+				end := i + 180
+				if end > len(b64) {
+					end = len(b64)
+				}
+				chunks = append(chunks, b64[i:end])
+			}
+			resp := new(dns.Msg)
+			resp.SetReply(&req)
+			resp.Authoritative = true
+			resp.Answer = []dns.RR{
+				&dns.TXT{
+					Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0},
+					Txt: chunks,
+				},
+			}
+			wire, _ := resp.Pack()
+			_, _ = udpConn.WriteTo(wire, from)
+		}
+	}()
+
+	reqJSON, _ := json.Marshal(dnsBootstrapRequest{
+		ShortUUID:    "subkey123456",
+		HWID:         strings.Repeat("ab", 32),
+		ServerPubKey: serverPubB64,
+		Zone:         zone,
+		Resolvers:    []string{"udp://" + udpConn.LocalAddr().String()},
+		Streams:      2,
+		TimeoutMs:    5000,
+	})
+	rawOut, err := FetchTurnBootstrapViaDNS(string(reqJSON))
+	if err != nil {
+		t.Fatalf("FetchTurnBootstrapViaDNS failed: %v", err)
+	}
+	var out dnsLeaseResponseJSON
+	if err := json.Unmarshal([]byte(rawOut), &out); err != nil {
+		t.Fatalf("unmarshal bootstrap response: %v", err)
+	}
+	if out.Status != dnsLeaseStatusOK || out.DeviceAccessRevision != 11 || out.Endpoint == nil || out.Lease == nil {
+		t.Fatalf("unexpected bootstrap output: %+v", out)
+	}
+	if out.Endpoint.Host != "wd2.stopstars.sbs" || len(out.Lease.Servers) != 2 {
+		t.Fatalf("unexpected endpoint/lease: %+v %+v", out.Endpoint, out.Lease)
 	}
 }
