@@ -43,6 +43,7 @@ type Endpoint struct {
 	dnsRouter      adapter.DNSRouter
 	logger         logger.ContextLogger
 	localAddresses []netip.Prefix
+	detourTag      string
 	endpoint       *wireguard.Endpoint
 	bindAccess     sync.Mutex
 	started        atomic.Bool
@@ -56,6 +57,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
 		logger:         logger,
 		localAddresses: options.Address,
+		detourTag:      options.Detour,
 	}
 	if options.Detour != "" && options.ListenPort != 0 {
 		return nil, E.New("`listen_port` is conflict with `detour`")
@@ -157,6 +159,12 @@ func (w *Endpoint) Close() error {
 
 func (w *Endpoint) InterfaceUpdated(ctx context.Context) {
 	if !w.started.Load() {
+		return
+	}
+	// In-process TURN transport manages physical sockets internally via
+	// NotifyVKTurnNetworkChanged; tearing down ClientBind/packetConn here
+	// drops buffered WireGuard packets without fixing any physical socket.
+	if w.detourTag == "vk-transport" {
 		return
 	}
 	go w.updateBind(ctx)

@@ -124,6 +124,7 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 			PeerAddr         string            `json:"peer_addr"`
 			UseUDP           *bool             `json:"use_udp"`
 			AllowTCPFallback *bool             `json:"allow_tcp_fallback"`
+			AllowUDPFallback *bool             `json:"allow_udp_fallback"`
 			UseWrapA         *bool             `json:"use_wrap_a"`
 			Password         string            `json:"wrap_a_password"`
 			DeviceID         string            `json:"device_id"`
@@ -174,7 +175,7 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if numConns > len(lease.Servers) {
 		numConns = len(lease.Servers)
 	}
-	useUDP := true
+	useUDP := false
 	if pc.UseUDP != nil {
 		useUDP = *pc.UseUDP
 	}
@@ -182,11 +183,16 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if pc.AllowTCPFallback != nil {
 		allowTCPFallback = *pc.AllowTCPFallback
 	}
+	allowUDPFallback := true
+	if pc.AllowUDPFallback != nil {
+		allowUDPFallback = *pc.AllowUDPFallback
+	}
 	prototypeLogs.reset([]string{pc.Password, pc.DeviceID, lease.Username, lease.Credential, lease.LeaseID})
 	p := proxy.NewProxy(proxy.Config{
 		PeerAddr:         pc.PeerAddr,
 		UseUDP:           useUDP,
 		AllowTCPFallback: allowTCPFallback,
+		AllowUDPFallback: allowUDPFallback,
 		UseWrapA:         true,
 		WrapAPassword:    pc.Password,
 		DeviceID:         pc.DeviceID,
@@ -221,17 +227,18 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if err != nil || len(publicKey) != 32 {
 		return nil, fmt.Errorf("invalid provisioned public key")
 	}
-	// Cap WireGuard inner MTU at 1220 so WG(32) + DTLS-CID(46) + WRAP-A(<=52) +
-	// TURN(4..36) + IP/UDP(28) stays within LTE/hotspot path MTUs (~1400-1428 B).
-	const turnWireGuardMaxMTU = 1220
+	// Match vk-turn-proxy-ios: accept server-provisioned MTU in [1200..1280],
+	// defaulting to 1280 (TCP-default TURN segments over MSS; UDP fallback clears
+	// IPv4 DF via sockopt_linux.go). BuildConfiguration aligns TUN MTU to wg.MTU.
+	const turnWireGuardDefaultMTU = 1280
 	wg := vkturn.WireGuardConfig{
 		PrivateKey: base64.StdEncoding.EncodeToString(privateKey),
 		PublicKey:  base64.StdEncoding.EncodeToString(publicKey),
 		Address:    provision.Address,
 		MTU:        provision.MTU,
 	}
-	if wg.MTU < 1200 || wg.MTU > turnWireGuardMaxMTU {
-		wg.MTU = turnWireGuardMaxMTU
+	if wg.MTU < 1200 || wg.MTU > turnWireGuardDefaultMTU {
+		wg.MTU = turnWireGuardDefaultMTU
 	}
 	text, err := vkturn.BuildConfiguration(settings.Route, &wg, id)
 	if err != nil {
@@ -291,14 +298,15 @@ func BeginVKTurnPrototype() int64 {
 }
 
 type VKTurnPrototypeStats struct {
-	ActiveConnections      int32
-	TxBytes                int64
-	RxBytes                int64
-	Error                  string
-	BrokerNeedsRotation    bool
+	ActiveConnections       int32
+	TxBytes                 int64
+	RxBytes                 int64
+	Error                   string
+	BrokerNeedsRotation     bool
 	BrokerFailedServersJSON string
-	BrokerAuthError        string
-	BrokerUsingTCPFallback bool
+	BrokerAuthError         string
+	BrokerUsingTCPFallback  bool
+	BrokerUsingUDPFallback  bool
 }
 
 func GetVKTurnPrototypeStats(id int64) *VKTurnPrototypeStats {
@@ -311,14 +319,15 @@ func GetVKTurnPrototypeStats(id int64) *VKTurnPrototypeStats {
 		}
 	}
 	return &VKTurnPrototypeStats{
-		ActiveConnections:      s.ActiveConns,
-		TxBytes:                s.TxBytes,
-		RxBytes:                s.RxBytes,
-		Error:                  vkturn.SessionError(id),
-		BrokerNeedsRotation:    health.NeedsRotation,
+		ActiveConnections:       s.ActiveConns,
+		TxBytes:                 s.TxBytes,
+		RxBytes:                 s.RxBytes,
+		Error:                   vkturn.SessionError(id),
+		BrokerNeedsRotation:     health.NeedsRotation,
 		BrokerFailedServersJSON: failedJSON,
-		BrokerAuthError:        health.AuthError,
-		BrokerUsingTCPFallback: health.UsingTCPFallback,
+		BrokerAuthError:         health.AuthError,
+		BrokerUsingTCPFallback:  health.UsingTCPFallback,
+		BrokerUsingUDPFallback:  health.UsingUDPFallback,
 	}
 }
 

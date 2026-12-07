@@ -65,3 +65,22 @@ func TestReadDeadlineAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPacketConnBuffersIncomingBurst(t *testing.T) {
+	p := &testPackets{make(chan []byte, 64)}
+	c := newPacketConn(p)
+	defer c.Close()
+
+	for i := 0; i < 64; i++ {
+		if _, err := c.Write([]byte{byte(i)}); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	buf := make([]byte, 16)
+	for i := 0; i < 64; i++ {
+		n, err := c.Read(buf)
+		if err != nil || n != 1 || buf[0] != byte(i) {
+			t.Fatalf("read %d: n=%d buf=%v err=%v", i, n, buf[:n], err)
+		}
+	}
+}

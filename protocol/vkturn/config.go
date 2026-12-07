@@ -61,6 +61,21 @@ func BuildConfiguration(route json.RawMessage, wg *WireGuardConfig, session int6
 		Peers      []peer   `json:"peers"`
 		Detour     string   `json:"detour"`
 	}
+	tunMTU := 1280
+	if wg != nil && wg.MTU >= 1200 && wg.MTU <= 1500 {
+		tunMTU = wg.MTU
+	}
+	inboundsJSON, err := json.Marshal([]map[string]any{{
+		"type":       "tun",
+		"tag":        "tun",
+		"address":    []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+		"mtu":        tunMTU,
+		"auto_route": true,
+		"stack":      "gvisor",
+	}})
+	if err != nil {
+		return "", err
+	}
 	c := struct {
 		Log          json.RawMessage `json:"log"`
 		DNS          json.RawMessage `json:"dns"`
@@ -72,7 +87,7 @@ func BuildConfiguration(route json.RawMessage, wg *WireGuardConfig, session int6
 	}{
 		Log:          json.RawMessage(`{"level":"info","timestamp":true}`),
 		DNS:          json.RawMessage(`{"servers":[{"type":"udp","tag":"dns","server":"1.1.1.1","detour":"vk-wg"}],"final":"dns","strategy":"ipv4_only"}`),
-		Inbounds:     json.RawMessage(`[{"type":"tun","tag":"tun","address":["172.19.0.1/30","fdfe:dcba:9876::1/126"],"mtu":1280,"auto_route":true,"stack":"gvisor"}]`),
+		Inbounds:     inboundsJSON,
 		Outbounds:    []outbound{{Type: "direct", Tag: "direct"}},
 		Route:        route,
 		Experimental: json.RawMessage(`{"cache_file":{"enabled":true,"path":"prototype-cache.db"}}`),

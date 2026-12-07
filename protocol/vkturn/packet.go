@@ -29,7 +29,7 @@ type packetConn struct {
 }
 
 func newPacketConn(p packetTransport) *packetConn {
-	c := &packetConn{transport: p, done: make(chan struct{}), incoming: make(chan receivedPacket, 1), deadlineChanged: make(chan struct{})}
+	c := &packetConn{transport: p, done: make(chan struct{}), incoming: make(chan receivedPacket, 128), deadlineChanged: make(chan struct{})}
 	go c.receive()
 	return c
 }

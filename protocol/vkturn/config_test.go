@@ -74,3 +74,34 @@ func TestInvalidRoutingRejected(t *testing.T) {
 		t.Fatal("accepted invalid routing")
 	}
 }
+
+func TestConfigurationAlignsTunMTUWithWireGuardMTU(t *testing.T) {
+	route := json.RawMessage(`{"final":"vk-wg"}`)
+	wg := WireGuardConfig{
+		PrivateKey: strings.Repeat("A", 43) + "=",
+		PublicKey:  strings.Repeat("A", 43) + "=",
+		Address:    "10.0.0.2/32",
+		MTU:        1220,
+	}
+	text, err := BuildConfiguration(route, &wg, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c struct {
+		Inbounds []struct {
+			MTU int `json:"mtu"`
+		} `json:"inbounds"`
+		Endpoints []struct {
+			MTU int `json:"mtu"`
+		} `json:"endpoints"`
+	}
+	if err := json.Unmarshal([]byte(text), &c); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Inbounds) != 1 || c.Inbounds[0].MTU != 1220 {
+		t.Fatalf("expected TUN MTU 1220 to match WireGuard MTU, got %+v", c.Inbounds)
+	}
+	if len(c.Endpoints) != 1 || c.Endpoints[0].MTU != 1220 {
+		t.Fatalf("expected WireGuard MTU 1220, got %+v", c.Endpoints)
+	}
+}
