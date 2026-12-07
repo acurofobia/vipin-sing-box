@@ -187,3 +187,17 @@ func NotifyNetworkChanged(id, expectedGeneration int64) bool {
 	p.NetworkChanged()
 	return true
 }
+
+// NotifyWake signals a live TURN session that the device woke from sleep/Doze
+// so it can immediately verify TURN allocation expiry and trigger fast recovery
+// without tearing down the TUN/WireGuard interface.
+func NotifyWake(id, expectedGeneration int64) bool {
+	sessionsMu.Lock()
+	defer sessionsMu.Unlock()
+	p := sessions[id]
+	if p == nil || expectedGeneration != generation || p.Stopped() {
+		return false
+	}
+	p.WakeHealthCheck()
+	return true
+}

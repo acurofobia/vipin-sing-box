@@ -3,6 +3,7 @@ package libbox
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -919,5 +920,139 @@ func TestEncodeDNSSubscriptionStartQNameRespects253CharLimit(t *testing.T) {
 	uLen := int(plain[0])
 	if gotUUID := string(plain[1 : 1+uLen]); gotUUID != req.ShortUUID {
 		t.Fatalf("decoded short_uuid %q != %q", gotUUID, req.ShortUUID)
+	}
+}
+
+func TestFetchTurnLeaseViaDNSPlainRaceDoesNotStarveUDP(t *testing.T) {
+	const zone = "l.stopstars.sbs"
+	const token = "test-lease-token-plain-race-001"
+
+	origStagger := plainLeaseStaggerDelay
+	plainLeaseStaggerDelay = 100 * time.Millisecond
+	t.Cleanup(func() { plainLeaseStaggerDelay = origStagger })
+
+	// Start a TCP listener that accepts and stalls (simulating blackholed TCP/53).
+	stalledTCP, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer stalledTCP.Close()
+	go func() {
+		for {
+			c, aerr := stalledTCP.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 512)
+				_, _ = conn.Read(buf)
+				time.Sleep(5 * time.Second)
+			}(c)
+		}
+	}()
+
+	// Start a fast UDP DNS server returning a valid encrypted TXT lease response.
+	udpConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer udpConn.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, rerr := udpConn.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			req := new(dns.Msg)
+			if err := req.Unpack(buf[:n]); err != nil || len(req.Question) == 0 {
+				continue
+			}
+			ct := buildTestEncryptedLeaseResponse(t, req.Question[0].Name, zone, token, dnsLeaseStatusOK, 9)
+			b64 := base64.StdEncoding.EncodeToString(ct)
+			resp := new(dns.Msg)
+			resp.SetReply(req)
+			resp.Authoritative = true
+			resp.Answer = append(resp.Answer, &dns.TXT{
+				Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 0},
+				Txt: []string{b64},
+			})
+			wire, _ := resp.Pack()
+			_, _ = udpConn.WriteTo(wire, from)
+		}
+	}()
+
+	reqPayload, _ := json.Marshal(dnsLeaseRequest{
+		UID:        42,
+		LeaseToken: token,
+		HWID:       "ANDROIDHWID999999",
+		Zone:       zone,
+		Resolvers: []string{
+			"tcp://" + stalledTCP.Addr().String(),
+			"udp://" + udpConn.LocalAddr().String(),
+		},
+		Streams:   2,
+		TimeoutMs: 5000,
+	})
+
+	start := time.Now()
+	rawOut, err := FetchTurnLeaseViaDNS(string(reqPayload))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("FetchTurnLeaseViaDNS failed: %v", err)
+	}
+	var out dnsLeaseResponseJSON
+	if err := json.Unmarshal([]byte(rawOut), &out); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if out.Status != dnsLeaseStatusOK || out.QType != "TXT" || !strings.HasPrefix(out.Resolver, "udp://") {
+		t.Fatalf("expected UDP TXT winner, got: %+v", out)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected plain race to bypass stalled TCP quickly, took %s", elapsed)
+	}
+}
+
+func TestDialProtectedDNSRetriesAcrossVPNSessionTransition(t *testing.T) {
+	origBackoffs := protectedDNSSessionEndBackoffs
+	protectedDNSSessionEndBackoffs = []time.Duration{
+		20 * time.Millisecond,
+		30 * time.Millisecond,
+		50 * time.Millisecond,
+	}
+	t.Cleanup(func() { protectedDNSSessionEndBackoffs = origBackoffs })
+
+	udpSrv, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp: %v", err)
+	}
+	defer udpSrv.Close()
+
+	var attempts atomic.Int32
+	androidProtectMu.Lock()
+	prevProtect := androidProtectFn
+	androidProtectFn = func(fd int32) error {
+		if attempts.Add(1) <= 2 {
+			return fmt.Errorf("VPN session ended")
+		}
+		return nil
+	}
+	androidProtectMu.Unlock()
+	t.Cleanup(func() {
+		androidProtectMu.Lock()
+		androidProtectFn = prevProtect
+		androidProtectMu.Unlock()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := dialProtectedDNS(ctx, "udp", udpSrv.LocalAddr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("expected dialProtectedDNS to succeed after VPN session transition, got: %v", err)
+	}
+	_ = conn.Close()
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("expected 3 protect attempts across transition, got %d", got)
 	}
 }

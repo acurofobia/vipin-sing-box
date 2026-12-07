@@ -262,6 +262,10 @@ func NotifyVKTurnNetworkChanged(id, generation int64) bool {
 	return vkturn.NotifyNetworkChanged(id, generation)
 }
 
+func NotifyVKTurnWake(id, generation int64) bool {
+	return vkturn.NotifyWake(id, generation)
+}
+
 func CancelVKTurnPrototype() {
 	prototypeLogs.Lock()
 	prototypeLogs.active = false

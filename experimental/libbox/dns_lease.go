@@ -432,24 +432,59 @@ func parseDNSLeaseResponsePlaintext(plain []byte) (*dnsLeaseResponseJSON, error)
 	return resp, nil
 }
 
+var protectedDNSSessionEndBackoffs = []time.Duration{
+	150 * time.Millisecond,
+	250 * time.Millisecond,
+	350 * time.Millisecond,
+	450 * time.Millisecond,
+}
+
+func isProtectedDNSSessionEnded(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "VPN session ended")
+}
+
 func dialProtectedDNS(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
-	dialer := net.Dialer{
-		Timeout: timeout,
-		Control: func(_, _ string, raw syscall.RawConn) error {
-			androidProtectMu.RLock()
-			protect := androidProtectFn
-			androidProtectMu.RUnlock()
-			if protect == nil {
-				return nil
-			}
-			var perr error
-			if err := raw.Control(func(fd uintptr) { perr = protect(int32(fd)) }); err != nil {
-				return err
-			}
-			return perr
-		},
+	dialOnce := func() (net.Conn, error) {
+		dialer := net.Dialer{
+			Timeout: timeout,
+			Control: func(_, _ string, raw syscall.RawConn) error {
+				androidProtectMu.RLock()
+				protect := androidProtectFn
+				androidProtectMu.RUnlock()
+				if protect == nil {
+					return nil
+				}
+				var perr error
+				if err := raw.Control(func(fd uintptr) { perr = protect(int32(fd)) }); err != nil {
+					return err
+				}
+				return perr
+			},
+		}
+		return dialer.DialContext(ctx, network, address)
 	}
-	return dialer.DialContext(ctx, network, address)
+
+	conn, err := dialOnce()
+	if !isProtectedDNSSessionEnded(err) {
+		return conn, err
+	}
+	// If the VPN service just invalidated its previous session (stop/restart)
+	// and closeRuntime() has not cleared androidProtectFn yet, wait briefly for
+	// the transition instead of failing an independent DNS RPC immediately.
+	for _, wait := range protectedDNSSessionEndBackoffs {
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		}
+		conn, err = dialOnce()
+		if !isProtectedDNSSessionEnded(err) {
+			return conn, err
+		}
+	}
+	return conn, err
 }
 
 func exchangeDNSWire(ctx context.Context, resolverSpec string, query *dns.Msg) (*dns.Msg, error) {
@@ -467,9 +502,9 @@ func exchangeDNSWire(ctx context.Context, resolverSpec string, query *dns.Msg) (
 		if sni == "" {
 			sni, _, _ = net.SplitHostPort(addr)
 		}
-		callCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		callCtx, cancel := context.WithTimeout(ctx, 3800*time.Millisecond)
 		defer cancel()
-		rawConn, err := dialProtectedDNS(callCtx, "tcp", addr, 2500*time.Millisecond)
+		rawConn, err := dialProtectedDNS(callCtx, "tcp", addr, 3500*time.Millisecond)
 		if err != nil {
 			return nil, err
 		}
@@ -485,9 +520,9 @@ func exchangeDNSWire(ctx context.Context, resolverSpec string, query *dns.Msg) (
 
 	case strings.HasPrefix(resolverSpec, "tcp://"):
 		addr := strings.TrimPrefix(resolverSpec, "tcp://")
-		callCtx, cancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+		callCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		defer cancel()
-		conn, err := dialProtectedDNS(callCtx, "tcp", addr, 2000*time.Millisecond)
+		conn, err := dialProtectedDNS(callCtx, "tcp", addr, 2500*time.Millisecond)
 		if err != nil {
 			return nil, err
 		}
@@ -652,6 +687,100 @@ func buildResolverChain(resolvers, systemDNS []string) []string {
 	return chain
 }
 
+// plainLeaseStaggerDelay is the Happy Eyeballs stagger between non-DoT
+// fallback resolvers (TCP -> UDP -> system DNS) in FetchTurnLeaseViaDNS so a
+// stalled TCP resolver does not starve UDP or carrier system DNS.
+var plainLeaseStaggerDelay = 300 * time.Millisecond
+
+// raceLeaseTXT races TXT DNS lease queries across specs with stagger between
+// launches, returning on the first valid response. anyTransportOK reports
+// whether at least one resolver completed a DNS exchange (so AAAA fallback is
+// still worthwhile).
+func raceLeaseTXT(ctx context.Context, req dnsLeaseRequest, specs []string, stagger time.Duration) (string, bool, error) {
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type outcome struct {
+		out         string
+		transportOK bool
+		err         error
+	}
+	ch := make(chan outcome, len(specs))
+	for i, spec := range specs {
+		idx := i
+		s := spec
+		go func() {
+			if idx > 0 && stagger > 0 {
+				t := time.NewTimer(time.Duration(idx) * stagger)
+				select {
+				case <-t.C:
+				case <-raceCtx.Done():
+					t.Stop()
+					ch <- outcome{err: raceCtx.Err()}
+					return
+				}
+			}
+			fqdn, header, key, err := encodeDNSLeaseQName(req, uint32(time.Now().Unix()))
+			if err != nil {
+				ch <- outcome{err: err}
+				return
+			}
+			query := new(dns.Msg)
+			query.SetQuestion(fqdn, dns.TypeTXT)
+			query.RecursionDesired = true
+			query.SetEdns0(1232, false)
+			ans, err := exchangeDNSWire(raceCtx, s, query)
+			if err != nil {
+				ch <- outcome{err: err}
+				return
+			}
+			if ans.Rcode != dns.RcodeSuccess {
+				ch <- outcome{transportOK: true, err: fmt.Errorf("dns rcode %d from %s", ans.Rcode, s)}
+				return
+			}
+			if ans.Truncated {
+				ch <- outcome{transportOK: true, err: errors.New("truncated TXT response")}
+				return
+			}
+			ciphertext, err := extractCiphertextFromTXT(ans)
+			if err != nil {
+				ch <- outcome{transportOK: true, err: err}
+				return
+			}
+			decoded, err := decryptDNSLeaseResponse(ciphertext, header, key)
+			if err != nil {
+				ch <- outcome{transportOK: true, err: err}
+				return
+			}
+			decoded.Resolver = s
+			decoded.QType = "TXT"
+			out, err := json.Marshal(decoded)
+			if err != nil {
+				ch <- outcome{transportOK: true, err: err}
+				return
+			}
+			ch <- outcome{out: string(out), transportOK: true}
+		}()
+	}
+
+	var lastErr error
+	anyTransportOK := false
+	for received := 0; received < len(specs); received++ {
+		res := <-ch
+		if res.transportOK {
+			anyTransportOK = true
+		}
+		if res.err == nil && res.out != "" {
+			cancel()
+			return res.out, true, nil
+		}
+		if res.err != nil {
+			lastErr = res.err
+		}
+	}
+	return "", anyTransportOK, lastErr
+}
+
 // FetchTurnLeaseViaDNS performs a 1-RTT encrypted DNS Lease RPC over the
 // configured resolver chain (Yandex DoT -> Yandex TCP/UDP -> system DNS) with
 // TXT -> AAAA fallback, returning the decrypted JSON response.
@@ -660,7 +789,7 @@ func FetchTurnLeaseViaDNS(requestJSON string) (string, error) {
 	if err := json.Unmarshal([]byte(requestJSON), &req); err != nil {
 		return "", fmt.Errorf("invalid DNS lease request JSON")
 	}
-	timeout := 8 * time.Second
+	timeout := 12 * time.Second
 	if req.TimeoutMs >= 1000 && req.TimeoutMs <= 30000 {
 		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
@@ -673,11 +802,52 @@ func FetchTurnLeaseViaDNS(requestJSON string) (string, error) {
 	}
 
 	var lastErr error
-	for _, resolverSpec := range chain {
+	// Happy-eyeballs staggered race across leading DoT resolvers for TXT first
+	// so a slow/stalled primary DoT does not burn 3.8s before trying the next.
+	startIdx := 0
+	dotN := leadingDoTCount(chain)
+	if dotN >= 2 {
+		encoded, anyTransportOK, err := raceLeaseTXT(ctx, req, chain[:dotN], dotStaggerDelay)
+		if err == nil {
+			return encoded, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		if !anyTransportOK {
+			startIdx = dotN
+		}
+	}
+	// If DoT failed at the transport layer (or wasn't configured) and multiple
+	// plain resolvers exist (TCP, UDP, system DNS), race their TXT queries with
+	// a short stagger so a stalled TCP resolver cannot starve UDP/system DNS.
+	plainRaced := false
+	if ctx.Err() == nil && startIdx == dotN && len(chain)-dotN >= 2 {
+		plainRaced = true
+		encoded, anyTransportOK, err := raceLeaseTXT(ctx, req, chain[dotN:], plainLeaseStaggerDelay)
+		if err == nil {
+			return encoded, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		if !anyTransportOK {
+			if lastErr == nil {
+				lastErr = errors.New("DNS lease lookup timed out")
+			}
+			return "", fmt.Errorf("DNS lease RPC failed: %w", lastErr)
+		}
+	}
+	for idx := startIdx; idx < len(chain); idx++ {
+		resolverSpec := chain[idx]
 		if ctx.Err() != nil {
 			break
 		}
-		for _, qtype := range []uint16{dns.TypeTXT, dns.TypeAAAA} {
+		qtypes := []uint16{dns.TypeTXT, dns.TypeAAAA}
+		if (dotN >= 2 && idx < dotN) || (plainRaced && idx >= dotN) {
+			qtypes = []uint16{dns.TypeAAAA}
+		}
+		for _, qtype := range qtypes {
 			if ctx.Err() != nil {
 				break
 			}
@@ -1086,9 +1256,9 @@ func dialDNSStreamSession(ctx context.Context, resolverSpec string) (*dotPipelin
 		if sni == "" {
 			sni, _, _ = net.SplitHostPort(addr)
 		}
-		dialCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		dialCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 		defer cancel()
-		rawConn, err := dialProtectedDNS(dialCtx, "tcp", addr, 2500*time.Millisecond)
+		rawConn, err := dialProtectedDNS(dialCtx, "tcp", addr, 3500*time.Millisecond)
 		if err != nil {
 			return nil, err
 		}
@@ -1105,9 +1275,9 @@ func dialDNSStreamSession(ctx context.Context, resolverSpec string) (*dotPipelin
 
 	case strings.HasPrefix(resolverSpec, "tcp://"):
 		addr := strings.TrimPrefix(resolverSpec, "tcp://")
-		dialCtx, cancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+		dialCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		defer cancel()
-		conn, err := dialProtectedDNS(dialCtx, "tcp", addr, 2000*time.Millisecond)
+		conn, err := dialProtectedDNS(dialCtx, "tcp", addr, 2500*time.Millisecond)
 		if err != nil {
 			return nil, err
 		}
@@ -1116,6 +1286,82 @@ func dialDNSStreamSession(ctx context.Context, resolverSpec string) (*dotPipelin
 	default:
 		return nil, fmt.Errorf("unsupported stream resolver %q", resolverSpec)
 	}
+}
+
+// dotStaggerDelay is the Happy Eyeballs head start given to the primary DoT
+// resolver before racing the secondary DoT resolver in parallel.
+var dotStaggerDelay = 500 * time.Millisecond
+
+// dialStaggeredDoTSessions races consecutive DoT resolvers with a short
+// stagger so a stalled primary DoT endpoint does not burn the full 3.5s dial
+// timeout before the backup DoT endpoint is attempted.
+func dialStaggeredDoTSessions(ctx context.Context, specs []string) (*dotPipelinedSession, string, error) {
+	if len(specs) == 1 {
+		sess, err := dialDNSStreamSession(ctx, specs[0])
+		return sess, specs[0], err
+	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type dialOutcome struct {
+		sess *dotPipelinedSession
+		spec string
+		err  error
+	}
+	ch := make(chan dialOutcome, len(specs))
+	for i, spec := range specs {
+		idx := i
+		s := spec
+		go func() {
+			if idx > 0 {
+				t := time.NewTimer(time.Duration(idx) * dotStaggerDelay)
+				select {
+				case <-t.C:
+				case <-raceCtx.Done():
+					t.Stop()
+					ch <- dialOutcome{spec: s, err: raceCtx.Err()}
+					return
+				}
+			}
+			sess, err := dialDNSStreamSession(raceCtx, s)
+			select {
+			case ch <- dialOutcome{sess: sess, spec: s, err: err}:
+			default:
+				if sess != nil {
+					sess.close()
+				}
+			}
+		}()
+	}
+
+	var lastErr error
+	for received := 0; received < len(specs); received++ {
+		res := <-ch
+		if res.err == nil && res.sess != nil {
+			cancel()
+			go func(rem int) {
+				for j := 0; j < rem; j++ {
+					if late := <-ch; late.sess != nil {
+						late.sess.close()
+					}
+				}
+			}(len(specs) - received - 1)
+			return res.sess, res.spec, nil
+		}
+		if res.err != nil {
+			lastErr = res.err
+		}
+	}
+	return nil, "", lastErr
+}
+
+// leadingDoTCount returns how many consecutive dot:// resolvers start chain.
+func leadingDoTCount(chain []string) int {
+	n := 0
+	for n < len(chain) && strings.HasPrefix(chain[n], "dot://") {
+		n++
+	}
+	return n
 }
 
 func newDotPipelinedSession(conn net.Conn) *dotPipelinedSession {
@@ -1703,17 +1949,44 @@ func FetchSubscriptionViaDNS(requestJSON string) (string, error) {
 		}
 	}
 
-	for _, resolverSpec := range chain {
+	dotN := leadingDoTCount(chain)
+	workChain := append([]string(nil), chain...)
+	racedDoT := false
+	for i := 0; i < len(workChain); {
 		if ctx.Err() != nil {
 			break
 		}
+		resolverSpec := workChain[i]
 		var sess *dotPipelinedSession
-		if isStreamResolver(resolverSpec) {
+		if !racedDoT && i == 0 && dotN >= 2 {
+			racedDoT = true
 			var dialErr error
-			sess, dialErr = dialDNSStreamSession(ctx, resolverSpec)
+			sess, resolverSpec, dialErr = dialStaggeredDoTSessions(ctx, workChain[:dotN])
 			if dialErr != nil {
+				i = dotN
 				lastErr = dialErr
 				continue
+			}
+			// Keep the remaining DoT resolvers as fallbacks before non-DoT
+			// resolvers in case the winner drops mid-transfer (e.g. EOF -> AAAA resume).
+			next := make([]string, 0, len(workChain)-1)
+			for _, spec := range workChain[:dotN] {
+				if spec != resolverSpec {
+					next = append(next, spec)
+				}
+			}
+			next = append(next, workChain[dotN:]...)
+			workChain = next
+			i = 0
+		} else {
+			i++
+			if isStreamResolver(resolverSpec) {
+				var dialErr error
+				sess, dialErr = dialDNSStreamSession(ctx, resolverSpec)
+				if dialErr != nil {
+					lastErr = dialErr
+					continue
+				}
 			}
 		}
 

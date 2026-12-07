@@ -33,8 +33,17 @@ func TestNetworkChangeRejectsRetiredSessionAndGeneration(t *testing.T) {
 	if !NotifyNetworkChanged(id, g) {
 		t.Fatal("current session did not receive network change")
 	}
+	if NotifyWake(id+1, g) || NotifyWake(id, g-1) {
+		t.Fatal("accepted an old wake event")
+	}
+	if !NotifyWake(id, g) {
+		t.Fatal("current session did not receive wake event")
+	}
 	InvalidateSessions()
 	if NotifyNetworkChanged(id, g) {
 		t.Fatal("accepted network event after cancellation")
+	}
+	if NotifyWake(id, g) {
+		t.Fatal("accepted wake event after cancellation")
 	}
 }
