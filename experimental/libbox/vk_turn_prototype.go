@@ -221,14 +221,17 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if err != nil || len(publicKey) != 32 {
 		return nil, fmt.Errorf("invalid provisioned public key")
 	}
+	// Cap WireGuard inner MTU at 1220 so WG(32) + DTLS-CID(46) + WRAP-A(<=52) +
+	// TURN(4..36) + IP/UDP(28) stays within LTE/hotspot path MTUs (~1400-1428 B).
+	const turnWireGuardMaxMTU = 1220
 	wg := vkturn.WireGuardConfig{
 		PrivateKey: base64.StdEncoding.EncodeToString(privateKey),
 		PublicKey:  base64.StdEncoding.EncodeToString(publicKey),
 		Address:    provision.Address,
 		MTU:        provision.MTU,
 	}
-	if wg.MTU < 1280 || wg.MTU > 1500 {
-		wg.MTU = 1280
+	if wg.MTU < 1200 || wg.MTU > turnWireGuardMaxMTU {
+		wg.MTU = turnWireGuardMaxMTU
 	}
 	text, err := vkturn.BuildConfiguration(settings.Route, &wg, id)
 	if err != nil {

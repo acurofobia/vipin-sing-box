@@ -435,8 +435,11 @@ func parseDNSLeaseResponsePlaintext(plain []byte) (*dnsLeaseResponseJSON, error)
 var protectedDNSSessionEndBackoffs = []time.Duration{
 	150 * time.Millisecond,
 	250 * time.Millisecond,
-	350 * time.Millisecond,
-	450 * time.Millisecond,
+	400 * time.Millisecond,
+	600 * time.Millisecond,
+	800 * time.Millisecond,
+	1000 * time.Millisecond,
+	1000 * time.Millisecond,
 }
 
 func isProtectedDNSSessionEnded(err error) bool {
