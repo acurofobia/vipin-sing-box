@@ -87,8 +87,8 @@ func (in *brokerLeaseInput) toProxyLease() (proxy.BrokerLease, error) {
 	if streams <= 0 || streams > len(in.Servers) {
 		streams = len(in.Servers)
 	}
-	if streams > 8 {
-		streams = 8
+	if streams > 12 {
+		streams = 12
 	}
 	return proxy.BrokerLease{
 		LeaseID:                    strings.TrimSpace(in.LeaseID),
@@ -169,8 +169,8 @@ func StartVKTurnPrototype(input string) (*VKTurnPrototypeSession, error) {
 	if numConns <= 0 {
 		numConns = lease.Streams
 	}
-	if numConns < 1 || numConns > 8 {
-		return nil, fmt.Errorf("TURN stream count must be 1...8")
+	if numConns < 1 || numConns > 12 {
+		return nil, fmt.Errorf("TURN stream count must be 1...12")
 	}
 	if numConns > len(lease.Servers) {
 		numConns = len(lease.Servers)

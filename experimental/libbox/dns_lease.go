@@ -245,8 +245,8 @@ func encodeDNSLeaseQName(req dnsLeaseRequest, nowUnix uint32) (string, []byte, [
 	if streams < 0 {
 		streams = 0
 	}
-	if streams > 8 {
-		streams = 8
+	if streams > 12 {
+		streams = 12
 	}
 	var flags byte
 	if req.ForceRotate {
@@ -1012,8 +1012,8 @@ func encodeDNSBootstrapQName(req dnsBootstrapRequest, nowUnix uint32) (string, [
 	if streams <= 0 {
 		streams = 2
 	}
-	if streams > 8 {
-		streams = 8
+	if streams > 12 {
+		streams = 12
 	}
 	var flags byte
 	if req.ForceRotate {
